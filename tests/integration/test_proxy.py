@@ -8,7 +8,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from distill import proxy
+from distill import prompt, proxy
 
 GH = "ghp" + "_aB3dEfGh1jKlMn0pQrStUvWxYz0123456789"  # split so scanners skip it
 
@@ -221,6 +221,38 @@ def test_openai_responses_stream(db):
     (row,) = rows(db)
     assert json.loads(row["response_json"])["output_text"] == "hi"
     assert (row["tokens_in"], row["tokens_out"]) == (5, 1)
+
+
+@pytest.mark.parametrize("status", ["incomplete", "failed"])
+def test_openai_responses_stream_unsuccessful_terminal(db, status):
+    event = "response." + status
+    reply = {"status": status, "output_text": "hi", "usage": {"input_tokens": 5, "output_tokens": 1}}
+    chunks = [
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n',
+        f"event: {event}\ndata: {json.dumps({'type': event, 'response': reply})}\n\n".encode(),
+    ]
+    with app_with("/v1/responses", chunks, db) as c:
+        r = c.post("/openai/v1/responses", json={"model": "gpt-x", "input": "x", "stream": True})
+        assert r.status_code == 200
+        assert r.content == b"".join(chunks)
+    (row,) = rows(db)
+    saved = json.loads(row["response_json"])
+    assert saved["output_text"] == "hi"
+    assert saved["status"] == status
+    assert saved["usage"] == reply["usage"]
+    assert (row["tokens_in"], row["tokens_out"]) == (5, 1)
+    assert prompt.finished(saved) is False
+
+
+def test_openai_responses_stream_without_terminal(db):
+    chunks = [
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n',
+    ]
+    with app_with("/v1/responses", chunks, db) as c:
+        r = c.post("/openai/v1/responses", json={"model": "gpt-x", "input": "x", "stream": True})
+        assert r.status_code == 200
+        assert r.content == b"".join(chunks)
+    assert rows(db) == []
 
 
 def test_openai_chat_stream(db):
